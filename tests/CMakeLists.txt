@@ -15,6 +15,7 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(unit_tests
     unit/test_types.cpp
+    unit/test_order_book.cpp
 )
 
 target_link_libraries(unit_tests
