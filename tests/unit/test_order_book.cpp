@@ -2,6 +2,7 @@
 #include "orderbook/order_book.hpp"
 #include "orderbook/price_level.hpp"
 #include "core/types.hpp"
+#include <cstddef>
 #include <random>
 #include <vector>
 #include <unordered_set>
@@ -402,7 +403,7 @@ TEST(OrderBookTest, RandomisedInsertCancelStressTest) {
             std::uniform_int_distribution<size_t> pick{0, active_oids.size() - 1};
             size_t idx = pick(rng);
             uint64_t oid = active_oids[idx];
-            active_oids.erase(active_oids.begin() + static_cast<long>(idx));
+            active_oids.erase(active_oids.begin() + static_cast<std::ptrdiff_t>(idx));
             ASSERT_TRUE(book.cancel_order(OrderId{oid}).has_value())
                 << "Cancellation of known active order " << oid << " failed";
         } else {

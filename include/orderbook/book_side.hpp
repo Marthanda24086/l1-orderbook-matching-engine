@@ -50,6 +50,7 @@ public:
     // Pre: no active order with this order_id exists in this side's index.
     PriceLevel::Iterator insert_order(Order order) {
         assert(order.is_valid());
+        assert(!has_order(order.order_id) && "Duplicate order_id in BookSide");
         core::Price price = order.price;
         auto [level_it, inserted] = levels_.emplace(
             std::piecewise_construct,

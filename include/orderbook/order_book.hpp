@@ -43,6 +43,7 @@ public:
     void add_order(Order order) {
         assert(order.instrument_id == instrument_id_ && "InstrumentId mismatch");
         assert(order.is_valid() && "Order must have positive qty");
+        assert(!has_order(order.order_id) && "Duplicate order_id in OrderBook");
         if (order.side == core::Side::Buy) {
             bids_.insert_order(std::move(order));
         } else {

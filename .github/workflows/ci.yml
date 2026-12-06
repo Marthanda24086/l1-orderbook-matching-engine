@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: Debug (ASan + UBSan)
+            build_type: Debug
+            extra_flags: -DENABLE_ASAN=ON -DENABLE_UBSAN=ON
+          - name: Release
+            build_type: Release
+            extra_flags: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure (${{ matrix.name }})
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DWARNINGS_AS_ERRORS=ON
+          ${{ matrix.extra_flags }}
+
+      - name: Build (${{ matrix.name }})
+        run: cmake --build build -j$(nproc)
+
+      - name: Test (${{ matrix.name }})
+        run: ctest --test-dir build --output-on-failure

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "matching/matching_engine.hpp"
+#include <cstddef>
 #include <random>
 #include <vector>
 
@@ -386,7 +387,7 @@ TEST(MatchingEngineTest, RandomizedDeterministicStressSimulation) {
             std::uniform_int_distribution<size_t> pick{0, active_oids.size() - 1};
             size_t idx = pick(rng);
             uint64_t oid = active_oids[idx];
-            active_oids.erase(active_oids.begin() + static_cast<long>(idx));
+            active_oids.erase(active_oids.begin() + static_cast<std::ptrdiff_t>(idx));
             engine.process_command(make_cancel(oid));
         } else if (!active_oids.empty()) {
             // Modify Order (10%)
@@ -405,4 +406,147 @@ TEST(MatchingEngineTest, RandomizedDeterministicStressSimulation) {
 
     auto final_report = engine.book().check_invariants();
     EXPECT_TRUE(final_report.ok) << "Final invariant failure: " << final_report.violation;
+}
+
+
+TEST(MatchingEngineTest, LimitIOCPartialFillCancelsRemainder) {
+    MatchingEngine engine{INST};
+
+    engine.process_command(make_limit(1, Side::Sell, 100, 20));
+    engine.process_command(make_limit(2, Side::Sell, 102, 25));
+
+    NewOrderCommand ioc_buy{
+        .order_id = OrderId{3},
+        .client_id = ClientId{1},
+        .instrument_id = INST,
+        .side = Side::Buy,
+        .order_type = OrderType::Limit,
+        .price = Price{101},
+        .qty = Qty{50},
+        .time_in_force = TimeInForce::IOC,
+        .timestamp_ns = 1500
+    };
+
+    auto events = engine.process_command(ioc_buy);
+    ASSERT_EQ(events.size(), 2u);
+
+    ASSERT_TRUE(std::holds_alternative<OrderExecutedEvent>(events[0]));
+    const auto& fill = std::get<OrderExecutedEvent>(events[0]);
+    EXPECT_EQ(fill.exec_price, Price{100});
+    EXPECT_EQ(fill.exec_qty, Qty{20});
+    EXPECT_EQ(fill.maker_order_id, OrderId{1});
+
+    ASSERT_TRUE(std::holds_alternative<OrderCancelledEvent>(events[1]));
+    const auto& cancel = std::get<OrderCancelledEvent>(events[1]);
+    EXPECT_EQ(cancel.order_id, OrderId{3});
+    EXPECT_EQ(cancel.cancelled_qty, Qty{30});
+    EXPECT_EQ(cancel.reason, CancelReason::IOCRemainder);
+
+    EXPECT_FALSE(engine.book().has_order(OrderId{3}));
+    EXPECT_EQ(*engine.book().best_ask(), Price{102});
+    EXPECT_TRUE(engine.book().check_invariants().ok);
+}
+
+TEST(MatchingEngineTest, SellSideMultiLevelSweepAndRemainderResting) {
+    MatchingEngine engine{INST};
+
+    engine.process_command(make_limit(1, Side::Buy, 103, 15));
+    engine.process_command(make_limit(2, Side::Buy, 102, 25));
+    engine.process_command(make_limit(3, Side::Buy, 101, 30));
+
+    auto events = engine.process_command(make_limit(4, Side::Sell, 102, 60));
+    ASSERT_EQ(events.size(), 3u);
+
+    const auto& fill1 = std::get<OrderExecutedEvent>(events[0]);
+    EXPECT_EQ(fill1.exec_price, Price{103});
+    EXPECT_EQ(fill1.exec_qty, Qty{15});
+    EXPECT_EQ(fill1.taker_side, Side::Sell);
+
+    const auto& fill2 = std::get<OrderExecutedEvent>(events[1]);
+    EXPECT_EQ(fill2.exec_price, Price{102});
+    EXPECT_EQ(fill2.exec_qty, Qty{25});
+
+    ASSERT_TRUE(std::holds_alternative<OrderAcceptedEvent>(events[2]));
+    const auto& acc = std::get<OrderAcceptedEvent>(events[2]);
+    EXPECT_EQ(acc.order_id, OrderId{4});
+    EXPECT_EQ(acc.price, Price{102});
+    EXPECT_EQ(acc.qty, Qty{20});
+
+    EXPECT_EQ(*engine.book().best_bid(), Price{101});
+    EXPECT_EQ(*engine.book().best_ask(), Price{102});
+    EXPECT_TRUE(engine.book().check_invariants().ok);
+}
+
+TEST(MatchingEngineTest, ModifyCrossingPartialFillRestsRemainder) {
+    MatchingEngine engine{INST};
+
+    engine.process_command(make_limit(1, Side::Sell, 105, 20));
+    engine.process_command(make_limit(2, Side::Buy, 100, 50));
+
+    auto events = engine.process_command(make_modify(2, 105, 50));
+    ASSERT_EQ(events.size(), 2u);
+
+    ASSERT_TRUE(std::holds_alternative<OrderExecutedEvent>(events[0]));
+    const auto& fill = std::get<OrderExecutedEvent>(events[0]);
+    EXPECT_EQ(fill.exec_price, Price{105});
+    EXPECT_EQ(fill.exec_qty, Qty{20});
+    EXPECT_EQ(fill.maker_order_id, OrderId{1});
+    EXPECT_EQ(fill.taker_order_id, OrderId{2});
+
+    ASSERT_TRUE(std::holds_alternative<OrderModifiedEvent>(events[1]));
+    const auto& mod = std::get<OrderModifiedEvent>(events[1]);
+    EXPECT_EQ(mod.order_id, OrderId{2});
+    EXPECT_EQ(mod.new_price, Price{105});
+    EXPECT_EQ(mod.new_qty, Qty{30});
+    EXPECT_FALSE(mod.priority_preserved);
+
+    EXPECT_EQ(*engine.book().best_bid(), Price{105});
+    EXPECT_EQ(engine.book().depth_at(Side::Buy, Price{105}), Qty{30});
+    EXPECT_FALSE(engine.book().best_ask().has_value());
+    EXPECT_TRUE(engine.book().check_invariants().ok);
+}
+
+TEST(MatchingEngineTest, ReplayDeterminismAcrossIndependentEngines) {
+    constexpr uint64_t SEED = 98765;
+    std::mt19937_64 rng{SEED};
+    std::uniform_int_distribution<int64_t> price_dist{96, 104};
+    std::uniform_int_distribution<uint64_t> qty_dist{1, 40};
+    std::uniform_int_distribution<int> side_dist{0, 1};
+    std::uniform_int_distribution<int> op_dist{0, 9};
+
+    std::vector<OrderCommand> commands;
+    commands.reserve(1000);
+    uint64_t next_oid = 1;
+    for (int i = 0; i < 1000; ++i) {
+        int op = op_dist(rng);
+        if (op < 6) {
+            Side s = (side_dist(rng) == 0) ? Side::Buy : Side::Sell;
+            commands.emplace_back(make_limit(next_oid++, s, price_dist(rng), qty_dist(rng)));
+        } else if (op < 8) {
+            Side s = (side_dist(rng) == 0) ? Side::Buy : Side::Sell;
+            commands.emplace_back(make_market(next_oid++, s, qty_dist(rng)));
+        } else if (op == 8 && next_oid > 1) {
+            std::uniform_int_distribution<uint64_t> oid_dist{1, next_oid - 1};
+            commands.emplace_back(make_cancel(oid_dist(rng)));
+        } else if (next_oid > 1) {
+            std::uniform_int_distribution<uint64_t> oid_dist{1, next_oid - 1};
+            commands.emplace_back(make_modify(oid_dist(rng), price_dist(rng), qty_dist(rng)));
+        }
+    }
+
+    MatchingEngine engine_a{INST};
+    MatchingEngine engine_b{INST};
+    std::vector<EngineEvent> events_a;
+    std::vector<EngineEvent> events_b;
+
+    for (const auto& cmd : commands) {
+        engine_a.process_command(cmd, [&events_a](const EngineEvent& e) { events_a.push_back(e); });
+        engine_b.process_command(cmd, [&events_b](const EngineEvent& e) { events_b.push_back(e); });
+    }
+
+    EXPECT_EQ(events_a, events_b);
+    EXPECT_EQ(engine_a.current_seq_num(), engine_b.current_seq_num());
+    EXPECT_EQ(engine_a.book().best_bid(), engine_b.book().best_bid());
+    EXPECT_EQ(engine_a.book().best_ask(), engine_b.book().best_ask());
+    EXPECT_EQ(engine_a.book().order_count(), engine_b.book().order_count());
 }
